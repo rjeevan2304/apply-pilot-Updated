@@ -17,7 +17,8 @@ import re
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
@@ -534,6 +535,82 @@ LINKEDIN_RETRY_STAGES = (None, "linkedin retry 1", "linkedin retry 2")   # then 
 RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
 PERMANENT_FAILURES = {404, 410, 451}
 
+# Naukri's web pages block headless browsers (the page comes back nearly empty), so
+# its descriptions come from the same JSON API JobSpy uses. Cheap, so bigger passes.
+NAUKRI_MAX_PER_PASS = 1000
+NAUKRI_DELAY = 1.0
+NAUKRI_API = "https://www.naukri.com/jobapi/v4/job"
+
+# Failures worth trying again later (once a day). LinkedIn has its own retry stages.
+RETRY_AFTER_HOURS = 24
+TRANSIENT_ERRORS = ("timeout", "rate_limited")
+
+
+def naukri_job_id(url: str) -> str | None:
+    """The numeric job id at the end of a Naukri job URL."""
+    m = re.search(r"-(\d{6,})(?:[/?#]|$)", url or "")
+    return m.group(1) if m else None
+
+
+def fetch_naukri_detail(url: str) -> dict:
+    """Description and apply URL for one Naukri job, from Naukri's JSON API."""
+    import requests
+    from jobspy.naukri.constant import job_page_headers
+    from jobspy.naukri.util import generate_nkparam
+
+    result: dict = {"full_description": None, "application_url": None, "status": "error",
+                    "tier_used": None, "error": None}
+    t0 = time.time()
+    job_id = naukri_job_id(url)
+    if not job_id:
+        result["error"] = "no data extracted"
+        result["elapsed"] = 0.0
+        return result
+    try:
+        resp = requests.get(
+            f"{NAUKRI_API}/{job_id}",
+            headers=job_page_headers | {"nkparam": generate_nkparam(job_id), "User-Agent": UA},
+            timeout=30,
+        )
+        if resp.status_code in (406, 429):
+            result["error"] = "rate_limited"
+        elif resp.status_code in PERMANENT_FAILURES:
+            result["error"] = f"HTTP {resp.status_code}"
+        elif resp.status_code != 200:
+            result["error"] = "timeout" if resp.status_code in RETRYABLE_STATUSES else f"HTTP {resp.status_code}"
+        else:
+            details = resp.json().get("jobDetails") or {}
+            desc = clean_description(details.get("description") or "")
+            if len(desc) >= 50:
+                result.update(full_description=desc, tier_used=1, status="ok",
+                              application_url=details.get("applyRedirectUrl") or url)
+            else:
+                result["error"] = "no data extracted"
+    except Exception as e:
+        result["error"] = "timeout" if "timeout" in str(e).lower() else str(e)[:200]
+    result["elapsed"] = time.time() - t0
+    return result
+
+
+def requeue_retryable(conn: sqlite3.Connection) -> int:
+    """Put failed jobs worth another try back in the queue. Returns how many.
+
+    Timeouts and rate limits are retried once a day (not LinkedIn, which has its own
+    stages). Naukri "no data extracted" rows are retried too: those failed because the
+    browser was blocked, which the API fetch now avoids.
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=RETRY_AFTER_HOURS)).isoformat()
+    marks = ",".join("?" for _ in TRANSIENT_ERRORS)
+    cur = conn.execute(
+        "UPDATE jobs SET detail_scraped_at = NULL, detail_error = NULL "
+        "WHERE full_description IS NULL AND detail_scraped_at < ? AND ("
+        f"  (site != 'linkedin' AND detail_error IN ({marks})) "
+        "   OR (site = 'naukri' AND detail_error = 'no data extracted'))",
+        (cutoff, *TRANSIENT_ERRORS),
+    )
+    conn.commit()
+    return cur.rowcount
+
 
 def scrape_detail_page(page, url: str) -> dict:
     """Full cascade for one detail page."""
@@ -637,6 +714,8 @@ def scrape_site_batch(
 
     if site == "linkedin":
         max_jobs = min(max_jobs or LINKEDIN_MAX_PER_PASS, LINKEDIN_MAX_PER_PASS)
+    elif site == "naukri":
+        max_jobs, delay = NAUKRI_MAX_PER_PASS, NAUKRI_DELAY
 
     if max_jobs:
         jobs = jobs[:max_jobs]
@@ -651,18 +730,22 @@ def scrape_site_batch(
     now = datetime.now(timezone.utc).isoformat()
 
     try:
-        with sync_playwright() as p:
-            launch_opts: dict = {"headless": True}
-            if _PROXY_CONFIG:
-                launch_opts["proxy"] = _PROXY_CONFIG["playwright"]
-            browser = p.chromium.launch(**launch_opts)
-            context = browser.new_context(user_agent=UA)
-            page = context.new_page()
+        with ExitStack() as stack:
+            page = None
+            if site != "naukri":      # Naukri uses its JSON API, no browser
+                p = stack.enter_context(sync_playwright())
+                launch_opts: dict = {"headless": True}
+                if _PROXY_CONFIG:
+                    launch_opts["proxy"] = _PROXY_CONFIG["playwright"]
+                browser = p.chromium.launch(**launch_opts)
+                stack.callback(browser.close)
+                context = browser.new_context(user_agent=UA)
+                page = context.new_page()
 
             for i, (url, title) in enumerate(jobs):
                 log.info("[%d/%d] %s", i + 1, len(jobs), title[:50] if title else url[:50])
 
-                result = scrape_detail_page(page, url)
+                result = fetch_naukri_detail(url) if page is None else scrape_detail_page(page, url)
                 stats["processed"] += 1
 
                 tier = result.get("tier_used")
@@ -706,14 +789,13 @@ def scrape_site_batch(
 
                 conn.commit()
 
-                if site == "linkedin" and result.get("error") == "rate_limited":
-                    log.warning("LinkedIn blocked us; stopping LinkedIn for this pass (retry next scan)")
+                if site in ("linkedin", "naukri") and result.get("error") == "rate_limited":
+                    log.warning("%s rate-limited us; stopping it for this pass (retried later)", site)
                     break
 
                 if i < len(jobs) - 1:
-                    time.sleep(delay + (random.uniform(0, 5) if site == "linkedin" else 0))
-
-            browser.close()
+                    jitter = {"linkedin": 5.0, "naukri": 1.0}.get(site, 0.0)
+                    time.sleep(delay + random.uniform(0, jitter))
     finally:
         if own_conn:
             conn.close()
@@ -920,6 +1002,10 @@ def run_enrichment(limit: int = 100, workers: int = 1) -> dict:
         if sample and not sample[0].startswith("http"):
             updated = resolve_wttj_urls(conn)
             log.info("WTTJ: %d URLs updated", updated)
+
+    requeued = requeue_retryable(conn)
+    if requeued:
+        log.info("Retrying %d earlier failures (timeouts, rate limits, blocked Naukri pages)", requeued)
 
     # Run the detail scraper
     stats = _run_detail_scraper(conn, max_per_site=limit, workers=workers)
