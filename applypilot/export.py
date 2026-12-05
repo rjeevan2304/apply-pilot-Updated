@@ -26,8 +26,8 @@ from applypilot.database import get_connection, job_company
 
 log = logging.getLogger(__name__)
 
-# Your experience is about 1 year 2 months. Postings asking for more than this are left out.
-MAX_YEARS_REQUIRED = 2
+# Postings asking for more than this many years are left out (set in scoring/scorer.py).
+from applypilot.scoring.scorer import MAX_YEARS_REQUIRED  # noqa: E402
 
 CSV_FIELDS = (
     "company", "title", "region", "location", "fit_score", "salary", "apply_url",

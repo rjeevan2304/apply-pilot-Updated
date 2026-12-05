@@ -128,6 +128,22 @@ def min_years_required(title: str | None, url: str | None, description: str | No
     return min(found) if found else None
 
 
+# Postings asking for more than this many years are skipped before scoring and left
+# out of the shortlist. Your experience is about 1 year 2 months.
+MAX_YEARS_REQUIRED = 3
+
+
+def _skip_reason(job: dict) -> str | None:
+    """Why a job is skipped without an LLM call, or None to score it."""
+    from applypilot.discovery.filters import title_ok
+    if not title_ok(job.get("title")):
+        return "senior/lead or excluded title"
+    yrs = min_years_required(job.get("title"), job.get("url"), job.get("full_description"))
+    if yrs is not None and yrs > MAX_YEARS_REQUIRED:
+        return f"asks for {yrs}+ years (limit {MAX_YEARS_REQUIRED})"
+    return None
+
+
 def _apply_years_rule(result: dict, job: dict) -> dict:
     """Hard seniority check: postings whose smallest stated experience is 5+ years score at most 3."""
     yrs = min_years_required(job.get("title"), job.get("url"), job.get("full_description"))
@@ -168,18 +184,18 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
         jobs = [dict(zip(columns, row)) for row in jobs]
 
     # Titles the search filters would have dropped (senior/lead/director/intern/...)
-    # are marked skipped without an LLM call. They never reach the 7+ shortlist.
-    # Catches jobs found before these rules existed (e.g. from Workday).
-    from applypilot.discovery.filters import title_ok
-    skipped = [j for j in jobs if not title_ok(j.get("title"))]
+    # and postings asking for more than MAX_YEARS_REQUIRED years are marked skipped
+    # without an LLM call. They never reach the 7+ shortlist.
+    reasons = {j["url"]: _skip_reason(j) for j in jobs}
+    skipped = [j for j in jobs if reasons[j["url"]]]
     if skipped:
         conn.executemany(
             "UPDATE jobs SET fit_score = 1, score_reasoning = ? WHERE url = ?",
-            [("\n(Skipped without an LLM call: senior/lead or excluded title.)", j["url"]) for j in skipped],
+            [(f"\n(Skipped without an LLM call: {reasons[j['url']]}.)", j["url"]) for j in skipped],
         )
         conn.commit()
-        log.info("Skipped %d job(s) by title without an LLM call", len(skipped))
-        jobs = [j for j in jobs if title_ok(j.get("title"))]
+        log.info("Skipped %d job(s) without an LLM call (title or years of experience)", len(skipped))
+        jobs = [j for j in jobs if not reasons[j["url"]]]
     if not jobs:
         return {"scored": 0, "skipped": len(skipped), "errors": 0, "elapsed": 0.0, "distribution": []}
 
