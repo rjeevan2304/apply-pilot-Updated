@@ -69,6 +69,7 @@ These are set in code, not in a config file, so change them in the places listed
 
 - **Places that count as "yours"**: `_INDIA_PLACES` and `_UAE_PLACES` in `applypilot/discovery/filters.py`. Add your city or country, or remove the UAE if you're not looking there.
 - **Maximum experience**: `MAX_YEARS_REQUIRED` in `applypilot/scoring/scorer.py` (currently 3). Postings asking for more years are skipped before scoring (no LLM call) and left out of the shortlist.
+- **Minimum pay**: `MIN_ANNUAL_INR` (7 lakh a year) and `MIN_MONTHLY_INR` (50,000 a month) in `applypilot/salary.py`. Jobs whose stated pay is below these are skipped before scoring and left out of the shortlist. A range counts by its top; jobs with no stated pay, or pay in another currency, are kept.
 - **Start date for application tracking**: `SINCE` in `applypilot/gmail_sync.py`, `APP_SINCE` in `applypilot/ui/server.py`, and the `"2026-10-01"` date in `applypilot/ui/static/index.html`. Set all three to your own start date.
 - **Job title filter**: `title_ok` in `applypilot/discovery/filters.py` drops senior, lead, intern and sales-type titles. Change these if your level is different.
 

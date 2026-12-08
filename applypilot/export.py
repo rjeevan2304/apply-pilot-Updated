@@ -109,6 +109,10 @@ def export_shortlist(
             if (min_years_required(j.get("title"), j.get("url"), j.get("full_description")) or 0)
             <= MAX_YEARS_REQUIRED]
 
+    # Pay: jobs stating less than 7 lakh a year (or 50,000 a month) are left out (applypilot/salary.py).
+    from applypilot.salary import low_pay_reason
+    jobs = [j for j in jobs if not low_pay_reason(j)]
+
     out = Path(output_dir) if output_dir else default_export_dir()
     out.mkdir(parents=True, exist_ok=True)
     jobs_dir = out / "jobs"

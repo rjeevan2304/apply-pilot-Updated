@@ -141,6 +141,10 @@ def _skip_reason(job: dict) -> str | None:
     yrs = min_years_required(job.get("title"), job.get("url"), job.get("full_description"))
     if yrs is not None and yrs > MAX_YEARS_REQUIRED:
         return f"asks for {yrs}+ years (limit {MAX_YEARS_REQUIRED})"
+    from applypilot.salary import low_pay_reason
+    pay = low_pay_reason(job)
+    if pay:
+        return f"low pay: {pay}"
     return None
 
 
@@ -184,7 +188,7 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
         jobs = [dict(zip(columns, row)) for row in jobs]
 
     # Titles the search filters would have dropped (senior/lead/director/intern/...)
-    # and postings asking for more than MAX_YEARS_REQUIRED years are marked skipped
+    # postings asking for more than MAX_YEARS_REQUIRED years, and low pay are marked skipped
     # without an LLM call. They never reach the 7+ shortlist.
     reasons = {j["url"]: _skip_reason(j) for j in jobs}
     skipped = [j for j in jobs if reasons[j["url"]]]
@@ -194,7 +198,7 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
             [(f"\n(Skipped without an LLM call: {reasons[j['url']]}.)", j["url"]) for j in skipped],
         )
         conn.commit()
-        log.info("Skipped %d job(s) without an LLM call (title or years of experience)", len(skipped))
+        log.info("Skipped %d job(s) without an LLM call (title, years of experience or pay)", len(skipped))
         jobs = [j for j in jobs if not reasons[j["url"]]]
     if not jobs:
         return {"scored": 0, "skipped": len(skipped), "errors": 0, "elapsed": 0.0, "distribution": []}
